@@ -3,6 +3,15 @@ import { Response, Request } from 'express'
 import { validateRequest } from './utils'
 import { loadSecrets } from './secrets'
 
+// Resend error names that mean "the account is out of sending allowance right
+// now" — not a broken request and not a provider outage (SYN-300). Resend
+// answers these with HTTP 429.
+const QUOTA_ERRORS: Record<string, string> = {
+  daily_quota_exceeded: 'Email provider daily sending quota reached',
+  monthly_quota_exceeded: 'Email provider monthly sending quota reached',
+  rate_limit_exceeded: 'Email provider rate limit reached, retry later',
+}
+
 export const sendEmail = async (
   request: Request<any, any, any>,
   response: Response
@@ -47,9 +56,10 @@ export const sendEmail = async (
   }
 
   console.log('[EMAIL] ✓ Validation passed')
+  // PII-safe: never log the recipient address(es); log only the count.
   console.log('[EMAIL] Sending email:', {
-    from: from || 'no-reply@updates.firstlovecenter.com',
-    to: to || 'test@email.com',
+    recipientCount: Array.isArray(to) ? to.length : 1,
+    hasFrom: !!from,
     subject,
     hasText: !!text,
     hasHtml: !!html,
@@ -99,11 +109,32 @@ export const sendEmail = async (
 
     // Handle errors from Resend
     if (res.error) {
-      console.log('[EMAIL] ❌ Resend error:', res.error.message)
+      // Resend returns its raw API error body: { statusCode, name, message }.
+      const code: string = res.error.name || 'unknown'
+      const quota = QUOTA_ERRORS[code]
+
+      if (quota) {
+        // The account's allowance, not a service fault: answer 429 with the
+        // code so callers can treat the email as skipped instead of failing
+        // the action that triggered it.
+        console.warn(`[EMAIL] ⚠️ Resend ${code}: ${quota}`)
+        return response.status(429).json({
+          success: false,
+          error: 'Email quota exceeded',
+          message: quota,
+          data: { provider: 'resend', code },
+        })
+      }
+
+      console.log('[EMAIL] ❌ Resend error:', {
+        code,
+        message: res.error.message,
+      })
       return response.status(502).json({
         success: false,
         error: 'Email provider error',
         message: res.error.message || 'Failed to send email',
+        data: { provider: 'resend', code },
       })
     }
 
